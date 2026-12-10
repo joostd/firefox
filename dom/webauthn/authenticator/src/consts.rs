@@ -22,6 +22,25 @@ pub const TYPE_MASK: u8 = 0x80;
 pub const TYPE_INIT: u8 = 0x80;
 pub const TYPE_CONT: u8 = 0x80;
 
+// The sequence number of a continuation packet occupies the low seven bits of
+// the byte following the channel id; the high bit distinguishes initialization
+// packets from continuation packets. CTAPHID therefore permits 128 continuation
+// packets, and with 64 byte reports a message of at most 7609 bytes. Messages
+// carrying ML-DSA keys and signatures exceed that: a packed attestation with an
+// ML-DSA-87 attestation certificate runs to about 13.5 kB. Authenticators send
+// such messages by letting the sequence number wrap, so mask our own counter to
+// accept, and produce, wrapped sequence numbers.
+//
+// Chromium reassembles a message from the length in the initialization packet
+// alone. It parses the sequence number but never checks it, validating only the
+// channel id, so it has always accepted wrapped sequence numbers. See
+// FidoHidMessage::AddContinuationPacket in device/fido/hid/fido_hid_message.cc.
+// Masking leaves us stricter than that: a packet that is dropped, duplicated
+// or reordered is still rejected unless it is displaced by an exact multiple
+// of 128. Either way the length of a message stays bounded by the 16 bit
+// length field of the initialization packet.
+pub const SEQ_MASK: u8 = 0x7f;
+
 // Size of header in U2F Init USB HID Packets
 pub const INIT_HEADER_SIZE: usize = 7;
 // Size of header in U2F Cont USB HID Packets

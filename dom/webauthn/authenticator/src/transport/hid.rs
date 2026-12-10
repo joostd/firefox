@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use super::TestDevice;
-use crate::consts::{Capability, HIDCmd, CID_BROADCAST};
+use crate::consts::{Capability, HIDCmd, CID_BROADCAST, SEQ_MASK};
 use crate::ctap2::commands::{CommandError, RequestCtap1, RequestCtap2, Retryable, StatusCode};
 use crate::status_update::{send_status, MessageDirection};
 use crate::transport::errors::{ApduErrorStatus, HIDError};
@@ -136,7 +136,7 @@ pub trait HIDDevice: FidoDevice + Read + Write {
         let mut sequence = 0u8;
         while count < send.len() {
             count += U2FHIDCont::write(self, sequence, &send[count..])?;
-            sequence += 1;
+            sequence = (sequence + 1) & SEQ_MASK;
         }
 
         Ok(())
@@ -154,7 +154,7 @@ pub trait HIDDevice: FidoDevice + Read + Write {
             while data.len() < data.capacity() {
                 let max = data.capacity() - data.len();
                 data.extend_from_slice(&U2FHIDCont::read(self, sequence, max)?);
-                sequence += 1;
+                sequence = (sequence + 1) & SEQ_MASK;
             }
             (cmd, data)
         };
@@ -333,7 +333,49 @@ impl<T: HIDDevice + TestDevice> FidoDeviceIO for T {
 
 #[cfg(test)]
 mod tests {
+    use super::HIDDevice;
+    use crate::consts::{Capability, HIDCmd, CONT_HEADER_SIZE, INIT_HEADER_SIZE, SEQ_MASK};
+    use crate::transport::platform::device::IN_HID_RPT_SIZE;
     use crate::{transport::device_selector::Device, CtapVersionSupport};
+
+    /// A message longer than 7609 bytes needs more than the 128 continuation
+    /// packets that a 7 bit sequence number can address, so the sequence number
+    /// wraps. Check that we reassemble such a message.
+    #[test]
+    fn test_read_wrapped_sequence_numbers() {
+        let init_payload = IN_HID_RPT_SIZE - INIT_HEADER_SIZE; // 57
+        let cont_payload = IN_HID_RPT_SIZE - CONT_HEADER_SIZE; // 59
+
+        // Long enough to need 135 continuation packets, so the sequence number
+        // wraps once and then counts up again.
+        let msg: Vec<u8> = (0..8000u32).map(|i| (i % 251) as u8).collect();
+        assert!(msg.len() > init_payload + (SEQ_MASK as usize + 1) * cont_payload);
+
+        let mut device = Device::new_pre_inited("hid/wrapped_sequence", Capability::CBOR);
+        let cid = *device.get_cid();
+
+        let mut packet = cid.to_vec();
+        packet.extend([
+            HIDCmd::Cbor.into(),
+            (msg.len() >> 8) as u8,
+            msg.len() as u8,
+        ]);
+        packet.extend_from_slice(&msg[..init_payload]);
+        device.add_read(&packet, 0);
+
+        let mut sequence = 0u8;
+        for chunk in msg[init_payload..].chunks(cont_payload) {
+            let mut packet = cid.to_vec();
+            packet.push(sequence);
+            packet.extend_from_slice(chunk);
+            device.add_read(&packet, 0);
+            sequence = (sequence + 1) & SEQ_MASK;
+        }
+
+        let (cmd, data) = device.u2f_read().expect("failed to reassemble message");
+        assert_eq!(cmd, HIDCmd::Cbor);
+        assert_eq!(data, msg);
+    }
 
     /// Test all possible capabilities flags.
     #[test]
