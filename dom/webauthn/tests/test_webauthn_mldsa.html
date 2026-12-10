@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<meta charset=utf-8>
+<head>
+  <title>ML-DSA credentials for W3C Web Authentication</title>
+  <script src="/tests/SimpleTest/SimpleTest.js"></script>
+  <script type="text/javascript" src="u2futil.js"></script>
+  <script type="text/javascript" src="cbor.js"></script>
+  <link rel="stylesheet" type="text/css" href="/tests/SimpleTest/test.css" />
+</head>
+<body>
+
+<h1>ML-DSA credentials for W3C Web Authentication</h1>
+<a target="_blank" href="https://bugzilla.mozilla.org/show_bug.cgi?id=2064183">Mozilla Bug 2064183</a>
+
+<script class="testbody" type="text/javascript">
+"use strict";
+
+// RFC 9964 COSE algorithm identifiers, the corresponding NIST CSOR
+// AlgorithmIdentifier OIDs, and the FIPS 204 key and signature sizes.
+const ML_DSA = [
+  { name: "ML-DSA-44", alg: -48, oidSuffix: 0x11, publicKeyLength: 1312, signatureLength: 2420 },
+  { name: "ML-DSA-65", alg: -49, oidSuffix: 0x12, publicKeyLength: 1952, signatureLength: 3309 },
+  { name: "ML-DSA-87", alg: -50, oidSuffix: 0x13, publicKeyLength: 2592, signatureLength: 4627 },
+];
+
+// SubjectPublicKeyInfo ::= SEQUENCE {
+//   algorithm  SEQUENCE { algorithm OBJECT IDENTIFIER },  -- no parameters
+//   subjectPublicKey BIT STRING }
+function checkSpki(spki, params) {
+  let bytes = new Uint8Array(spki);
+  is(bytes.length, 22 + params.publicKeyLength,
+     `${params.name} SPKI has the expected length`);
+
+  let oid = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, params.oidSuffix];
+  is(bytes[0], 0x30, `${params.name} SPKI is a SEQUENCE`);
+  is(bytes[4], 0x30, `${params.name} AlgorithmIdentifier is a SEQUENCE`);
+  is(bytes[5], oid.length, `${params.name} AlgorithmIdentifier has no parameters`);
+  is(JSON.stringify([...bytes.slice(6, 6 + oid.length)]), JSON.stringify(oid),
+     `${params.name} AlgorithmIdentifier has the expected OID`);
+  is(bytes[17], 0x03, `${params.name} subjectPublicKey is a BIT STRING`);
+  is(bytes[21], 0x00, `${params.name} subjectPublicKey has no unused bits`);
+}
+
+add_task(async function test_mldsa_credentials() {
+  await SpecialPowers.pushPrefEnv({"set": [["security.webauthn.always_allow_direct_attestation", true]]});
+  await addVirtualAuthenticator();
+
+  for (let params of ML_DSA) {
+    let challenge = new Uint8Array(16);
+    window.crypto.getRandomValues(challenge);
+
+    let credential = await navigator.credentials.create({
+      publicKey: {
+        challenge,
+        rp: { name: "ML-DSA test" },
+        user: { id: new Uint8Array(16), name: "name", displayName: "displayName" },
+        pubKeyCredParams: [{ type: "public-key", alg: params.alg }],
+        attestation: "direct",
+      },
+    });
+    ok(credential, `${params.name} credential was created`);
+
+    is(credential.response.getPublicKeyAlgorithm(), params.alg,
+       `${params.name} credential reports the requested algorithm`);
+    checkSpki(credential.response.getPublicKey(), params);
+
+    // The virtual authenticator self-attests with the credential key, so the
+    // attestation statement names the same algorithm.
+    let attObj = CBOR.decode(credential.response.attestationObject);
+    is(attObj.fmt, "packed", `${params.name} attestation format is packed`);
+    is(attObj.attStmt.alg, params.alg,
+       `${params.name} attestation statement reports the requested algorithm`);
+    is(attObj.attStmt.sig.byteLength, params.signatureLength,
+       `${params.name} attestation signature has the expected length`);
+
+    window.crypto.getRandomValues(challenge);
+    let assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge,
+        allowCredentials: [{ type: "public-key", id: credential.rawId }],
+      },
+    });
+    ok(assertion, `${params.name} assertion was returned`);
+    is(assertion.response.signature.byteLength, params.signatureLength,
+       `${params.name} assertion signature has the expected length`);
+  }
+});
+
+add_task(async function test_algorithm_preference_order() {
+  await addVirtualAuthenticator();
+
+  let challenge = new Uint8Array(16);
+  window.crypto.getRandomValues(challenge);
+
+  // The authenticator supports both, and must honour the relying party's
+  // order of preference rather than its own.
+  let credential = await navigator.credentials.create({
+    publicKey: {
+      challenge,
+      rp: { name: "ML-DSA test" },
+      user: { id: new Uint8Array(16), name: "name", displayName: "displayName" },
+      pubKeyCredParams: [
+        { type: "public-key", alg: -48 },
+        { type: "public-key", alg: -7 },
+      ],
+    },
+  });
+  is(credential.response.getPublicKeyAlgorithm(), -48,
+     "the first supported algorithm offered by the relying party is used");
+});
+
+</script>
+</body>
+</html>

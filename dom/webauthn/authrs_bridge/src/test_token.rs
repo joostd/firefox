@@ -3,7 +3,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use authenticator::authenticatorservice::{RegisterArgs, SignArgs};
-use authenticator::crypto::{ecdsa_p256_sha256_sign_raw, COSEAlgorithm, COSEKey, SharedSecret};
+use authenticator::crypto::{
+    ecdsa_p256_sha256_sign_raw, mldsa_sign_raw, COSEAlgorithm, COSEKey, CryptoError, SharedSecret,
+};
 use authenticator::ctap2::{
     attestation::{
         AAGuid, AttestationObject, AttestationStatement, AttestationStatementPacked,
@@ -28,7 +30,7 @@ use authenticator::ctap2::{
     preflight::CheckKeyHandle,
     server::{
         AuthenticatorAttachment, CredentialProtectionPolicy, PublicKeyCredentialDescriptor,
-        PublicKeyCredentialUserEntity, RelyingParty,
+        PublicKeyCredentialParameters, PublicKeyCredentialUserEntity, RelyingParty,
     },
 };
 use authenticator::errors::{AuthenticatorError, CommandError, HIDError, U2FTokenError};
@@ -57,9 +59,74 @@ const VIRTUAL_TOKEN_AAGUID: AAGuid = AAGuid([
     0x68, 0xe1, 0x00, 0xa5, 0x0b, 0x47, 0x91, 0x04, 0xb8, 0x54, 0x97, 0xa9, 0xba, 0x51, 0x06, 0x38,
 ]);
 
+/// The algorithms a TestToken will create credentials with, in the order they
+/// are preferred when the relying party offers a choice.
+const SUPPORTED_ALGORITHMS: &[COSEAlgorithm] = &[
+    COSEAlgorithm::ES256,
+    COSEAlgorithm::ML_DSA_44,
+    COSEAlgorithm::ML_DSA_65,
+    COSEAlgorithm::ML_DSA_87,
+];
+
+/// ML-DSA-87 key generation and signing need more stack than
+/// `nsIThreadManager::kThreadPoolStackSize` gives the background thread pool
+/// that runs these requests, so run them on a thread of our own rather than
+/// overflow it. ML-DSA-44 and ML-DSA-65 both fit. A real authenticator does
+/// this work on the device.
+///
+/// Measured by bisection against the NSS we ship: ML-DSA-87 crashes at 288 KiB
+/// and succeeds at 320 KiB, versus the pool's 256 KiB. The stack is consumed
+/// inside NSS's ML-DSA implementation rather than here, so the figure tracks
+/// how NSS is built, not this crate, and the size below leaves roughly three
+/// times the measurement to absorb that. Overshooting costs reserved address
+/// space, which is never committed; undershooting kills the parent process
+/// with a guard page fault.
+fn with_large_stack<T, F>(f: F) -> Result<T, HIDError>
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    const STACK_SIZE: usize = 1024 * 1024;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, f)
+            .or(Err(HIDError::DeviceError))?
+            .join()
+            .or(Err(HIDError::DeviceError))
+    })
+}
+
+fn generate_key(alg: COSEAlgorithm) -> Result<(Vec<u8>, COSEKey), HIDError> {
+    match alg {
+        COSEAlgorithm::ML_DSA_44 | COSEAlgorithm::ML_DSA_65 | COSEAlgorithm::ML_DSA_87 => {
+            with_large_stack(|| COSEKey::generate(alg))?
+        }
+        _ => COSEKey::generate(alg),
+    }
+    .or(Err(HIDError::DeviceError))
+}
+
+fn sign_with_algorithm(
+    alg: COSEAlgorithm,
+    privkey: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>, HIDError> {
+    match alg {
+        COSEAlgorithm::ES256 => ecdsa_p256_sha256_sign_raw(privkey, data),
+        COSEAlgorithm::ML_DSA_44 | COSEAlgorithm::ML_DSA_65 | COSEAlgorithm::ML_DSA_87 => {
+            // None: the COSE ML-DSA algorithms use the empty context string.
+            with_large_stack(|| mldsa_sign_raw(alg, privkey, data, None))?
+        }
+        _ => Err(CryptoError::UnsupportedAlgorithm(alg)),
+    }
+    .or(Err(HIDError::DeviceError))
+}
+
 #[derive(Debug)]
 struct TestTokenCredential {
     id: Vec<u8>,
+    alg: COSEAlgorithm,
     privkey: Vec<u8>,
     user_handle: Vec<u8>,
     sign_count: AtomicU32,
@@ -94,8 +161,7 @@ impl TestTokenCredential {
 
         let mut data = auth_data.to_vec();
         data.extend_from_slice(client_data_hash.as_ref());
-        let signature =
-            ecdsa_p256_sha256_sign_raw(&self.privkey, &data).or(Err(HIDError::DeviceError))?;
+        let signature = sign_with_algorithm(self.alg, &self.privkey, &data)?;
 
         Ok(GetAssertionResponse {
             credentials,
@@ -154,9 +220,11 @@ impl TestToken {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_credential(
         &self,
         id: &[u8],
+        alg: COSEAlgorithm,
         privkey: &[u8],
         rp: &RelyingParty,
         is_discoverable_credential: bool,
@@ -166,6 +234,7 @@ impl TestToken {
     ) {
         let c = TestTokenCredential {
             id: id.to_vec(),
+            alg,
             privkey: privkey.to_vec(),
             rp: rp.clone(),
             is_discoverable_credential,
@@ -585,6 +654,12 @@ impl VirtualFidoDevice for TestToken {
                 user_verification: Some(self.has_user_verification),
                 ..Default::default()
             },
+            algorithms: Some(
+                SUPPORTED_ALGORITHMS
+                    .iter()
+                    .map(|alg| PublicKeyCredentialParameters { alg: *alg })
+                    .collect(),
+            ),
             ..Default::default()
         })
     }
@@ -608,16 +683,19 @@ impl VirtualFidoDevice for TestToken {
         // Handled by caller
 
         // 3. Validate pubKeyCredParams
-        if !req
+        // Choose the first algorithm that we support, honouring the relying
+        // party's order of preference.
+        let Some(alg) = req
             .pub_cred_params
             .iter()
-            .any(|x| x.alg == COSEAlgorithm::ES256)
-        {
+            .map(|x| x.alg)
+            .find(|alg| SUPPORTED_ALGORITHMS.contains(alg))
+        else {
             return Err(HIDError::Command(CommandError::StatusCode(
                 StatusCode::UnsupportedAlgorithm,
                 None,
             )));
-        }
+        };
 
         // 4. initialize "uv" and "up" bits to false
         let mut flags = AuthenticatorDataFlags::empty();
@@ -708,8 +786,7 @@ impl VirtualFidoDevice for TestToken {
         }
 
         // 16. Generate a new credential.
-        let (private, public) =
-            COSEKey::generate(COSEAlgorithm::ES256).map_err(|_| HIDError::DeviceError)?;
+        let (private, public) = generate_key(alg)?;
         let counter = 0;
 
         // 17. and 18. Store credential
@@ -721,6 +798,7 @@ impl VirtualFidoDevice for TestToken {
         thread_rng().fill_bytes(&mut id);
         self.insert_credential(
             &id,
+            alg,
             &private,
             &req.rp,
             req.options.resident_key.unwrap_or(false),
@@ -749,10 +827,10 @@ impl VirtualFidoDevice for TestToken {
         let mut data = auth_data.to_vec();
         data.extend_from_slice(req.client_data_hash.as_ref());
 
-        let sig = ecdsa_p256_sha256_sign_raw(&private, &data).or(Err(HIDError::DeviceError))?;
+        let sig = sign_with_algorithm(alg, &private, &data)?;
 
         let att_stmt = AttestationStatement::Packed(AttestationStatementPacked {
-            alg: COSEAlgorithm::ES256,
+            alg,
             sig: sig.as_slice().into(),
             attestation_cert: vec![],
         });
@@ -936,8 +1014,11 @@ impl TestTokenManager {
             .get_mut(authenticator_id)
             .ok_or(NS_ERROR_INVALID_ARG)?;
         let rp = RelyingParty::from(rp_id);
+        // The WebDriver Virtual Authenticator API supplies a PKCS#8 private
+        // key without an algorithm. Only ES256 credentials can be added.
         token.insert_credential(
             id,
+            COSEAlgorithm::ES256,
             privkey,
             &rp,
             is_resident_credential,

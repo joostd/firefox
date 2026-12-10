@@ -11,6 +11,8 @@ const cose_kty_ec2 = 2;
 const cose_alg = 3;
 const cose_alg_ECDSA_w_SHA256 = -7;
 const cose_alg_ECDSA_w_SHA512 = -36;
+// Unassigned in the COSE Algorithms registry, so nothing can support it.
+const cose_alg_unassigned = -55;
 const cose_crv = -1;
 const cose_crv_P256 = 1;
 const cose_crv_x = -2;

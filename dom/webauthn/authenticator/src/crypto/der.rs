@@ -26,6 +26,18 @@ pub const OID_RSA_ENCRYPTION_BYTES: &[u8] = &[
     /* RFC 4055 (rsaEncryption) */
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
 ];
+pub const OID_ML_DSA_44_BYTES: &[u8] = &[
+    /* NIST CSOR 2.16.840.1.101.3.4.3.17 (id-ml-dsa-44) */
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+];
+pub const OID_ML_DSA_65_BYTES: &[u8] = &[
+    /* NIST CSOR 2.16.840.1.101.3.4.3.18 (id-ml-dsa-65) */
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+];
+pub const OID_ML_DSA_87_BYTES: &[u8] = &[
+    /* NIST CSOR 2.16.840.1.101.3.4.3.19 (id-ml-dsa-87) */
+    0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+];
 
 pub type Result<T> = std::result::Result<T, CryptoError>;
 

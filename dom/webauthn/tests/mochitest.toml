@@ -113,6 +113,14 @@ run-if = [
   "os != 'win'", # Bug 1718296 (Windows 10 1903+ has its own window and U2F that we cannot control with tests.)
 ]
 
+["test_webauthn_mldsa.html"]
+fail-if = [
+  "xorigin", # NotAllowedError
+]
+run-if = [
+  "os != 'win'", # Bug 1718296 (Windows 10 1903+ has its own window and U2F that we cannot control with tests.)
+]
+
 ["test_webauthn_no_token.html"]
 run-if = [
   "os != 'win'", # Bug 1718296 (Windows 10 1903+ has its own window and U2F that we cannot control with tests.)
