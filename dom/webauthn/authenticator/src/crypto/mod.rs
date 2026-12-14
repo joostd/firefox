@@ -18,13 +18,13 @@ mod nss;
 use nss as backend;
 
 use backend::{
-    decrypt_aes_256_cbc_no_pad, ecdhe_p256_raw, encrypt_aes_256_cbc_no_pad, gen_p256, hmac_sha256,
-    random_bytes, sha256,
+    decrypt_aes_256_cbc_no_pad, ecdhe_p256_raw, encrypt_aes_256_cbc_no_pad, gen_mldsa, gen_p256,
+    hmac_sha256, random_bytes, sha256,
 };
 
 mod der;
 
-pub use backend::ecdsa_p256_sha256_sign_raw;
+pub use backend::{ecdsa_p256_sha256_sign_raw, mldsa_sign_raw};
 
 pub struct PinUvAuthProtocol(pub(crate) Box<dyn PinProtocolImpl + Send + Sync>);
 impl PinUvAuthProtocol {
@@ -967,6 +967,14 @@ impl COSEKey {
                 };
                 Ok((private, public))
             }
+            COSEAlgorithm::ML_DSA_44 | COSEAlgorithm::ML_DSA_65 | COSEAlgorithm::ML_DSA_87 => {
+                let (private, pub_key) = gen_mldsa(alg)?;
+                let public = COSEKey {
+                    alg,
+                    key: COSEKeyType::AKP(COSEAKPKey { pub_key }),
+                };
+                Ok((private, public))
+            }
             _ => Err(CryptoError::UnsupportedAlgorithm(alg)),
         }
     }
@@ -1274,7 +1282,10 @@ pub fn parse_u2f_der_certificate(data: &[u8]) -> Result<U2FRegisterAnswer<'_>, C
 mod test {
     use std::convert::TryFrom;
 
-    use super::backend::{ecdsa_p256_sha256_sign_raw, test_ecdsa_p256_sha256_verify_raw};
+    use super::backend::{
+        ecdsa_p256_sha256_sign_raw, mldsa_sign_raw, test_ecdsa_p256_sha256_verify_raw,
+        test_mldsa_verify_raw,
+    };
     use super::{
         backend::hmac_sha256, backend::sha256, backend::test_ecdh_p256_raw, COSEAlgorithm, COSEKey,
         Curve, PinProtocolImpl, PinUvAuth1, PinUvAuth2, PinUvAuthProtocol, PublicInputs,
@@ -1428,6 +1439,54 @@ mod test {
         };
         let actual = cose_key.der_spki().expect("Failed to serialize key");
         assert_eq!(actual, expected);
+    }
+    #[test]
+    fn test_mldsa_generate_sign_verify() {
+        for (alg, sig_len) in [
+            (COSEAlgorithm::ML_DSA_44, 2420),
+            (COSEAlgorithm::ML_DSA_65, 3309),
+            (COSEAlgorithm::ML_DSA_87, 4627),
+        ] {
+            let (private, public) = COSEKey::generate(alg).expect("could not generate a key pair");
+            assert_eq!(public.alg, alg);
+
+            let data = b"authenticatorData || clientDataHash";
+            // None: the COSE ML-DSA algorithms use the empty context string.
+            let signature = mldsa_sign_raw(alg, &private, data, None).expect("could not sign");
+            assert_eq!(signature.len(), sig_len);
+
+            let spki = public.der_spki().expect("could not serialize public key");
+            // None: the COSE ML-DSA algorithms are defined to use the empty
+            // context, which is what mldsa_sign_raw signs with.
+            test_mldsa_verify_raw(&spki, &signature, data, None)
+                .expect("could not verify signature");
+
+            let mut bad_signature = signature.clone();
+            bad_signature[0] ^= 1;
+            assert!(test_mldsa_verify_raw(&spki, &bad_signature, data, None).is_err());
+
+            assert!(test_mldsa_verify_raw(&spki, &signature, b"other data", None).is_err());
+
+            // An explicitly empty context is the same as no parameter at all,
+            // so this must succeed. It also confirms the mechanism parameter
+            // is well formed: a wrong CK_SIGN_ADDITIONAL_CONTEXT layout would
+            // be rejected as CKR_MECHANISM_PARAM_INVALID and make the
+            // non-empty case below pass for the wrong reason.
+            test_mldsa_verify_raw(&spki, &signature, data, Some(b""))
+                .expect("empty context should verify");
+
+            // A signature made with the empty context must not verify under a
+            // non-empty one.
+            assert!(test_mldsa_verify_raw(&spki, &signature, data, Some(b"ctx")).is_err());
+
+            // The context is carried through signing too: a signature made
+            // under one context verifies under that context and no other.
+            let ctx_signature =
+                mldsa_sign_raw(alg, &private, data, Some(b"ctx")).expect("could not sign");
+            test_mldsa_verify_raw(&spki, &ctx_signature, data, Some(b"ctx"))
+                .expect("context signature should verify under the same context");
+            assert!(test_mldsa_verify_raw(&spki, &ctx_signature, data, None).is_err());
+        }
     }
 
     #[test]
