@@ -465,23 +465,28 @@ function verifySignature(key, data, derSig) {
   return crypto.subtle.verify(alg, key, sigData, data);
 }
 
-async function addCredential(authenticatorId, rpId) {
-  let keyPair = await crypto.subtle.generateKey(
-    {
-      name: "ECDSA",
-      namedCurve: "P-256",
-    },
-    true,
-    ["sign"]
-  );
+// `privateKey` is a base64url PKCS#8 key. A P-256 one is generated if it is
+// not supplied; pass one to add a credential of some other algorithm, which
+// addCredential infers from the key.
+async function addCredential(authenticatorId, rpId, privateKey = null) {
+  if (privateKey === null) {
+    let keyPair = await crypto.subtle.generateKey(
+      {
+        name: "ECDSA",
+        namedCurve: "P-256",
+      },
+      true,
+      ["sign"]
+    );
+
+    privateKey = await crypto.subtle
+      .exportKey("pkcs8", keyPair.privateKey)
+      .then(privateKey => bytesToBase64UrlSafe(privateKey));
+  }
 
   let credId = new Uint8Array(32);
   crypto.getRandomValues(credId);
   credId = bytesToBase64UrlSafe(credId);
-
-  let privateKey = await crypto.subtle
-    .exportKey("pkcs8", keyPair.privateKey)
-    .then(privateKey => bytesToBase64UrlSafe(privateKey));
 
   await SpecialPowers.spawnChrome(
     [authenticatorId, credId, rpId, privateKey],
@@ -503,6 +508,32 @@ async function addCredential(authenticatorId, rpId) {
   );
 
   return credId;
+}
+
+async function getCredentials(authenticatorId) {
+  // Array.from, because what comes back across the chrome boundary is array
+  // like rather than an Array, so find() and map() do not work on it.
+  let credentials = await SpecialPowers.spawnChrome(
+    [authenticatorId],
+    authenticatorId => {
+      let webauthnService = Cc["@mozilla.org/webauthn/service;1"].getService(
+        Ci.nsIWebAuthnService
+      );
+
+      return webauthnService
+        .getCredentials(authenticatorId)
+        .map(credential => ({
+          credentialId: credential.credentialId,
+          isResidentCredential: credential.isResidentCredential,
+          rpId: credential.rpId,
+          privateKey: credential.privateKey,
+          userHandle: credential.userHandle,
+          signCount: credential.signCount,
+        }));
+    }
+  );
+
+  return Array.from(credentials);
 }
 
 async function removeCredential(authenticatorId, credId) {

@@ -147,6 +147,54 @@ fn expect_tag_with_short_len(tag: u8, z: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok(z.split_at(h[0] as usize))
 }
 
+// Given "tag || len || value || rest" where len is in definite form and no
+// more than two bytes long, returns (value, rest).
+fn expect_tag(tag: u8, z: &[u8]) -> Result<(&[u8], &[u8])> {
+    let (h, z) = z.split_first().ok_or(CryptoError::MalformedInput)?;
+    if *h != tag {
+        return Err(CryptoError::MalformedInput);
+    }
+    let (h, z) = z.split_first().ok_or(CryptoError::MalformedInput)?;
+    let (len, z) = match *h {
+        0x81 => {
+            let (n, z) = z.split_first().ok_or(CryptoError::MalformedInput)?;
+            (*n as usize, z)
+        }
+        0x82 => {
+            if z.len() < 2 {
+                return Err(CryptoError::MalformedInput);
+            }
+            let (n, z) = z.split_at(2);
+            (((n[0] as usize) << 8) | n[1] as usize, z)
+        }
+        n if n < 0x80 => (n as usize, z),
+        _ => return Err(CryptoError::MalformedInput),
+    };
+    if len > z.len() {
+        return Err(CryptoError::MalformedInput);
+    }
+    Ok(z.split_at(len))
+}
+
+// Given a DER encoded RFC 5208 PrivateKeyInfo,
+//   PrivateKeyInfo ::= SEQUENCE {
+//        version                   INTEGER,
+//        privateKeyAlgorithm       AlgorithmIdentifier,
+//        privateKey                OCTET STRING,
+//        attributes           [0]  IMPLICIT Attributes OPTIONAL },
+// returns the algorithm OID and the parameters that follow it, both still in
+// the encoding used by the OID_* constants above.
+pub fn read_pkcs8_algorithm(z: &[u8]) -> Result<(&[u8], &[u8])> {
+    let (body, rest) = expect_tag(TAG_SEQUENCE, z)?;
+    if !rest.is_empty() {
+        return Err(CryptoError::MalformedInput);
+    }
+    let (_version, body) = expect_tag(TAG_INTEGER, body)?;
+    let (algorithm, _) = expect_tag(TAG_SEQUENCE, body)?;
+    let (oid, parameters) = expect_tag(TAG_OBJECT_ID, algorithm)?;
+    Ok((oid, parameters))
+}
+
 // Given a DER encoded RFC 3279 Ecdsa-Sig-Value,
 //   Ecdsa-Sig-Value  ::=  SEQUENCE  {
 //        r     INTEGER,

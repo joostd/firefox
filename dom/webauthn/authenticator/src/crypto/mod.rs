@@ -619,6 +619,41 @@ impl<'de> Deserialize<'de> for COSEAlgorithm {
     }
 }
 
+impl COSEAlgorithm {
+    /// The algorithm of a PKCS#8 private key, taken from its
+    /// AlgorithmIdentifier. Only the algorithms a credential can be created
+    /// with are recognised, so this doubles as a check that a key supplied
+    /// from outside is one we can sign with.
+    pub fn from_pkcs8(private_key: &[u8]) -> Result<Self, CryptoError> {
+        let (oid, parameters) = der::read_pkcs8_algorithm(private_key)?;
+        if oid == der::OID_EC_PUBLIC_KEY_BYTES {
+            // For an EC key the curve is in the AlgorithmIdentifier
+            // parameters, and ES256 is P-256 only.
+            if parameters != der::object_id(der::OID_SECP256R1_BYTES)? {
+                return Err(CryptoError::UnknownAlgorithm);
+            }
+            return Ok(COSEAlgorithm::ES256);
+        }
+
+        let alg = if oid == der::OID_ML_DSA_44_BYTES {
+            COSEAlgorithm::ML_DSA_44
+        } else if oid == der::OID_ML_DSA_65_BYTES {
+            COSEAlgorithm::ML_DSA_65
+        } else if oid == der::OID_ML_DSA_87_BYTES {
+            COSEAlgorithm::ML_DSA_87
+        } else {
+            return Err(CryptoError::UnknownAlgorithm);
+        };
+
+        // The AlgorithmIdentifier parameters are absent for ML-DSA, which is
+        // what der_spki emits and what NSS will accept.
+        if !parameters.is_empty() {
+            return Err(CryptoError::MalformedInput);
+        }
+        Ok(alg)
+    }
+}
+
 impl TryFrom<i64> for COSEAlgorithm {
     type Error = CryptoError;
     fn try_from(i: i64) -> Result<Self, Self::Error> {
@@ -1440,54 +1475,6 @@ mod test {
         let actual = cose_key.der_spki().expect("Failed to serialize key");
         assert_eq!(actual, expected);
     }
-    #[test]
-    fn test_mldsa_generate_sign_verify() {
-        for (alg, sig_len) in [
-            (COSEAlgorithm::ML_DSA_44, 2420),
-            (COSEAlgorithm::ML_DSA_65, 3309),
-            (COSEAlgorithm::ML_DSA_87, 4627),
-        ] {
-            let (private, public) = COSEKey::generate(alg).expect("could not generate a key pair");
-            assert_eq!(public.alg, alg);
-
-            let data = b"authenticatorData || clientDataHash";
-            // None: the COSE ML-DSA algorithms use the empty context string.
-            let signature = mldsa_sign_raw(alg, &private, data, None).expect("could not sign");
-            assert_eq!(signature.len(), sig_len);
-
-            let spki = public.der_spki().expect("could not serialize public key");
-            // None: the COSE ML-DSA algorithms are defined to use the empty
-            // context, which is what mldsa_sign_raw signs with.
-            test_mldsa_verify_raw(&spki, &signature, data, None)
-                .expect("could not verify signature");
-
-            let mut bad_signature = signature.clone();
-            bad_signature[0] ^= 1;
-            assert!(test_mldsa_verify_raw(&spki, &bad_signature, data, None).is_err());
-
-            assert!(test_mldsa_verify_raw(&spki, &signature, b"other data", None).is_err());
-
-            // An explicitly empty context is the same as no parameter at all,
-            // so this must succeed. It also confirms the mechanism parameter
-            // is well formed: a wrong CK_SIGN_ADDITIONAL_CONTEXT layout would
-            // be rejected as CKR_MECHANISM_PARAM_INVALID and make the
-            // non-empty case below pass for the wrong reason.
-            test_mldsa_verify_raw(&spki, &signature, data, Some(b""))
-                .expect("empty context should verify");
-
-            // A signature made with the empty context must not verify under a
-            // non-empty one.
-            assert!(test_mldsa_verify_raw(&spki, &signature, data, Some(b"ctx")).is_err());
-
-            // The context is carried through signing too: a signature made
-            // under one context verifies under that context and no other.
-            let ctx_signature =
-                mldsa_sign_raw(alg, &private, data, Some(b"ctx")).expect("could not sign");
-            test_mldsa_verify_raw(&spki, &ctx_signature, data, Some(b"ctx"))
-                .expect("context signature should verify under the same context");
-            assert!(test_mldsa_verify_raw(&spki, &ctx_signature, data, None).is_err());
-        }
-    }
 
     #[test]
     fn test_ec2_key_to_cbor() {
@@ -1624,6 +1611,99 @@ mod test {
             let cose_key_cbor = serde_cbor::to_vec(&cose_key).expect("Failed to serialize key");
             let actual = serde_cbor::from_slice(&cose_key_cbor).expect("Failed to deserialize key");
             assert_eq!(cose_key, actual);
+        }
+    }
+
+    #[test]
+    fn test_algorithm_from_pkcs8() {
+        // The PKCS#8 keys COSEKey::generate produces must be recognised, so
+        // that a credential exported and re-imported over WebDriver keeps its
+        // algorithm.
+        for alg in [
+            COSEAlgorithm::ES256,
+            COSEAlgorithm::ML_DSA_44,
+            COSEAlgorithm::ML_DSA_65,
+            COSEAlgorithm::ML_DSA_87,
+        ] {
+            let (private, _) = COSEKey::generate(alg).expect("could not generate key");
+            assert_eq!(
+                COSEAlgorithm::from_pkcs8(&private).expect("could not read algorithm"),
+                alg,
+                "{alg:?}"
+            );
+        }
+
+        // A well formed Ed25519 PKCS#8 key (RFC 8410) with a zero seed. This
+        // parses, so it is rejected on its algorithm rather than on the
+        // encoding.
+        let ed25519 = decode_hex(
+            "302E020100300506032B65700422042000000000000000000000000000000000\
+             00000000000000000000000000000000",
+        );
+        assert!(COSEAlgorithm::from_pkcs8(&ed25519).is_err());
+
+        // id-ecPublicKey with secp384r1 in the parameters. Only the curve
+        // distinguishes this from an ES256 key, so it checks that the
+        // parameters are looked at and not just the algorithm OID.
+        let secp384r1 = decode_hex("3015020100301006072A8648CE3D020106052B81040022");
+        assert!(COSEAlgorithm::from_pkcs8(&secp384r1).is_err());
+
+        // id-ml-dsa-44 with a NULL in the AlgorithmIdentifier parameters,
+        // which must be absent. NSS rejects such a key, so accepting it here
+        // would only move the failure to the first signature.
+        let mldsa_with_params = decode_hex("3012020100300D06096086480165030403110500");
+        assert!(COSEAlgorithm::from_pkcs8(&mldsa_with_params).is_err());
+
+        assert!(COSEAlgorithm::from_pkcs8(b"").is_err());
+        assert!(COSEAlgorithm::from_pkcs8(b"\x30\x03\x02\x01\x00").is_err());
+    }
+
+    #[test]
+    fn test_mldsa_generate_sign_verify() {
+        for (alg, sig_len) in [
+            (COSEAlgorithm::ML_DSA_44, 2420),
+            (COSEAlgorithm::ML_DSA_65, 3309),
+            (COSEAlgorithm::ML_DSA_87, 4627),
+        ] {
+            let (private, public) = COSEKey::generate(alg).expect("could not generate a key pair");
+            assert_eq!(public.alg, alg);
+
+            let data = b"authenticatorData || clientDataHash";
+            // None: the COSE ML-DSA algorithms use the empty context string.
+            let signature = mldsa_sign_raw(alg, &private, data, None).expect("could not sign");
+            assert_eq!(signature.len(), sig_len);
+
+            let spki = public.der_spki().expect("could not serialize public key");
+            // None: the COSE ML-DSA algorithms are defined to use the empty
+            // context, which is what mldsa_sign_raw signs with.
+            test_mldsa_verify_raw(&spki, &signature, data, None)
+                .expect("could not verify signature");
+
+            let mut bad_signature = signature.clone();
+            bad_signature[0] ^= 1;
+            assert!(test_mldsa_verify_raw(&spki, &bad_signature, data, None).is_err());
+
+            assert!(test_mldsa_verify_raw(&spki, &signature, b"other data", None).is_err());
+
+            // An explicitly empty context is the same as no parameter at all,
+            // so this must succeed. It also confirms the mechanism parameter
+            // is well formed: a wrong CK_SIGN_ADDITIONAL_CONTEXT layout would
+            // be rejected as CKR_MECHANISM_PARAM_INVALID and make the
+            // non-empty case below pass for the wrong reason.
+            test_mldsa_verify_raw(&spki, &signature, data, Some(b""))
+                .expect("empty context should verify");
+
+            // A signature made with the empty context must not verify under a
+            // non-empty one.
+            assert!(test_mldsa_verify_raw(&spki, &signature, data, Some(b"ctx")).is_err());
+
+            // The context is carried through signing too: a signature made
+            // under one context verifies under that context and no other.
+            let ctx_signature =
+                mldsa_sign_raw(alg, &private, data, Some(b"ctx")).expect("could not sign");
+            test_mldsa_verify_raw(&spki, &ctx_signature, data, Some(b"ctx"))
+                .expect("context signature should verify under the same context");
+            assert!(test_mldsa_verify_raw(&spki, &ctx_signature, data, None).is_err());
         }
     }
 
