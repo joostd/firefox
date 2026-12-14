@@ -516,6 +516,9 @@ pub enum COSEAlgorithm {
     Ed448 = -53,                       //  EdDSA using the Ed448 parameter set
     ESP512 = -52,                      //  ECDSA using P-521 curve and SHA-512
     ESP384 = -51,                      //  ECDSA using P-384 curve and SHA-384
+    ML_DSA_87 = -50,                   //  ML-DSA-87 (RFC 9964)
+    ML_DSA_65 = -49,                   //  ML-DSA-65 (RFC 9964)
+    ML_DSA_44 = -48,                   //  ML-DSA-44 (RFC 9964)
     ES256K = -47,                      //  ECDSA using secp256k1 curve and SHA-256
     HSS_LMS = -46,                     //  HSS/LMS hash-based digital signature
     SHAKE256 = -45,                    //  SHAKE-256 512-bit Hash Value
@@ -626,6 +629,9 @@ impl TryFrom<i64> for COSEAlgorithm {
             i if i == COSEAlgorithm::Ed448 as i64 => Ok(COSEAlgorithm::Ed448),
             i if i == COSEAlgorithm::ESP512 as i64 => Ok(COSEAlgorithm::ESP512),
             i if i == COSEAlgorithm::ESP384 as i64 => Ok(COSEAlgorithm::ESP384),
+            i if i == COSEAlgorithm::ML_DSA_87 as i64 => Ok(COSEAlgorithm::ML_DSA_87),
+            i if i == COSEAlgorithm::ML_DSA_65 as i64 => Ok(COSEAlgorithm::ML_DSA_65),
+            i if i == COSEAlgorithm::ML_DSA_44 as i64 => Ok(COSEAlgorithm::ML_DSA_44),
             i if i == COSEAlgorithm::ES256K as i64 => Ok(COSEAlgorithm::ES256K),
             i if i == COSEAlgorithm::HSS_LMS as i64 => Ok(COSEAlgorithm::HSS_LMS),
             i if i == COSEAlgorithm::SHAKE256 as i64 => Ok(COSEAlgorithm::SHAKE256),
@@ -843,6 +849,46 @@ impl COSERSAKey {
     }
 }
 
+/// An Algorithm Key Pair (AKP), used by ML-DSA (RFC 9964). The algorithm
+/// identifier in the enclosing `COSEKey` determines the parameter set, and so
+/// the key length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct COSEAKPKey {
+    /// The raw public key.
+    pub pub_key: Vec<u8>,
+}
+
+impl COSEAKPKey {
+    pub fn der_spki(&self, alg: COSEAlgorithm) -> Result<Vec<u8>, CryptoError> {
+        let (oid, len) = match alg {
+            COSEAlgorithm::ML_DSA_44 => (der::OID_ML_DSA_44_BYTES, 1312),
+            COSEAlgorithm::ML_DSA_65 => (der::OID_ML_DSA_65_BYTES, 1952),
+            COSEAlgorithm::ML_DSA_87 => (der::OID_ML_DSA_87_BYTES, 2592),
+            _ => return Err(CryptoError::UnsupportedAlgorithm(alg)),
+        };
+
+        if self.pub_key.len() != len {
+            return Err(CryptoError::MalformedInput);
+        }
+
+        // SubjectPublicKeyInfo
+        der::sequence(&[
+            // algorithm: AlgorithmIdentifier
+            &der::sequence(&[
+                // algorithm
+                &der::object_id(oid)?,
+                // parameters
+                // (absent for ML-DSA)
+            ])?,
+            // subjectPublicKey
+            &der::bit_string(
+                // the raw ML-DSA public key
+                self.pub_key.as_slice(),
+            )?,
+        ])
+    }
+}
+
 // https://tools.ietf.org/html/rfc8152#section-13
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -855,6 +901,8 @@ pub enum COSEKeyTypeId {
     EC2 = 2,
     /// RSA
     RSA = 3,
+    /// Algorithm Key Pair
+    AKP = 7,
 }
 
 impl Serialize for COSEKeyTypeId {
@@ -873,6 +921,7 @@ impl TryFrom<i64> for COSEKeyTypeId {
             i if i == COSEKeyTypeId::OKP as i64 => Ok(COSEKeyTypeId::OKP),
             i if i == COSEKeyTypeId::EC2 as i64 => Ok(COSEKeyTypeId::EC2),
             i if i == COSEKeyTypeId::RSA as i64 => Ok(COSEKeyTypeId::RSA),
+            i if i == COSEKeyTypeId::AKP as i64 => Ok(COSEKeyTypeId::AKP),
             _ => Err(CryptoError::UnknownKeyType),
         }
     }
@@ -889,6 +938,8 @@ pub enum COSEKeyType {
     OKP(COSEOKPKey),
     /// Identifies this as an RSA key
     RSA(COSERSAKey),
+    /// Identifies this as an algorithm key pair
+    AKP(COSEAKPKey),
 }
 
 /// A COSE Key as provided by the Authenticator. You should never need
@@ -906,16 +957,18 @@ impl COSEKey {
     /// Generates a new key pair for the specified algorithm.
     /// Returns an PKCS#8 encoding of the private key, and the public key as a COSEKey.
     pub fn generate(alg: COSEAlgorithm) -> Result<(Vec<u8>, Self), CryptoError> {
-        if alg != COSEAlgorithm::ES256 && alg != COSEAlgorithm::ECDH_ES_HKDF256 {
-            return Err(CryptoError::UnsupportedAlgorithm(alg));
+        match alg {
+            COSEAlgorithm::ES256 | COSEAlgorithm::ECDH_ES_HKDF256 => {
+                let (private, public) = gen_p256()?;
+                let cose_ec2_key = COSEEC2Key::from_sec1_uncompressed(Curve::SECP256R1, &public)?;
+                let public = COSEKey {
+                    alg,
+                    key: COSEKeyType::EC2(cose_ec2_key),
+                };
+                Ok((private, public))
+            }
+            _ => Err(CryptoError::UnsupportedAlgorithm(alg)),
         }
-        let (private, public) = gen_p256()?;
-        let cose_ec2_key = COSEEC2Key::from_sec1_uncompressed(Curve::SECP256R1, &public)?;
-        let public = COSEKey {
-            alg,
-            key: COSEKeyType::EC2(cose_ec2_key),
-        };
-        Ok((private, public))
     }
 
     pub fn der_spki(&self) -> Result<Vec<u8>, CryptoError> {
@@ -923,6 +976,7 @@ impl COSEKey {
             COSEKeyType::EC2(ec2_key) => ec2_key.der_spki(),
             COSEKeyType::OKP(okp_key) => okp_key.der_spki(),
             COSEKeyType::RSA(rsa_key) => rsa_key.der_spki(),
+            COSEKeyType::AKP(akp_key) => akp_key.der_spki(self.alg),
         }
     }
 }
@@ -955,6 +1009,9 @@ impl<'de> Deserialize<'de> for COSEKey {
                 // RSA specific
                 let mut n: Option<Vec<u8>> = None;
                 let mut e: Option<Vec<u8>> = None;
+
+                // AKP specific
+                let mut pub_key: Option<Vec<u8>> = None;
 
                 while let Some(key) = map.next_key()? {
                     // See https://www.iana.org/assignments/cose/cose.xhtml#key-type-parameters
@@ -998,6 +1055,13 @@ impl<'de> Deserialize<'de> for COSEKey {
                                 let value: ByteBuf = map.next_value()?;
                                 n = Some(value.to_vec());
                             }
+                            Some(COSEKeyTypeId::AKP) => {
+                                if pub_key.is_some() {
+                                    return Err(SerdeError::duplicate_field("pub"));
+                                }
+                                let value: ByteBuf = map.next_value()?;
+                                pub_key = Some(value.to_vec());
+                            }
                         },
                         -2 => match key_type {
                             None => return Err(SerdeError::missing_field("key_type")),
@@ -1014,6 +1078,11 @@ impl<'de> Deserialize<'de> for COSEKey {
                                 }
                                 let value: ByteBuf = map.next_value()?;
                                 e = Some(value.to_vec());
+                            }
+                            // -2 is the private key of an AKP key pair, which
+                            // must never appear in a credential public key.
+                            Some(COSEKeyTypeId::AKP) => {
+                                return Err(SerdeError::custom("unexpected field: priv (-2)"));
                             }
                         },
                         -3 if key_type == Some(COSEKeyTypeId::EC2) => {
@@ -1048,6 +1117,11 @@ impl<'de> Deserialize<'de> for COSEKey {
                         let n = n.ok_or_else(|| SerdeError::missing_field("n (-1)"))?;
                         let e = e.ok_or_else(|| SerdeError::missing_field("e (-2)"))?;
                         COSEKeyType::RSA(COSERSAKey { e, n })
+                    }
+                    COSEKeyTypeId::AKP => {
+                        let pub_key =
+                            pub_key.ok_or_else(|| SerdeError::missing_field("pub (-1)"))?;
+                        COSEKeyType::AKP(COSEAKPKey { pub_key })
                     }
                 };
                 Ok(COSEKey { alg, key: res })
@@ -1090,6 +1164,14 @@ impl Serialize for COSEKey {
                     &3 => &self.alg,
                     &-1 => &serde_bytes::Bytes::new(&key.n),
                     &-2 => &serde_bytes::Bytes::new(&key.e),
+                )
+            }
+            COSEKeyType::AKP(key) => {
+                serialize_map!(
+                    serializer,
+                    &1 => &COSEKeyTypeId::AKP,
+                    &3 => &self.alg,
+                    &-1 => &serde_bytes::Bytes::new(&key.pub_key),
                 )
             }
         }
@@ -1198,7 +1280,7 @@ mod test {
         Curve, PinProtocolImpl, PinUvAuth1, PinUvAuth2, PinUvAuthProtocol, PublicInputs,
         SharedSecret,
     };
-    use crate::crypto::{COSEEC2Key, COSEKeyType, COSEOKPKey, COSERSAKey};
+    use crate::crypto::{COSEAKPKey, COSEEC2Key, COSEKeyType, COSEOKPKey, COSERSAKey, CryptoError};
     use crate::ctap2::attestation::AAGuid;
     use crate::ctap2::commands::client_pin::Pin;
     use crate::ctap2::commands::get_info::{
@@ -1398,6 +1480,110 @@ mod test {
         let cose_key_cbor = serde_cbor::to_vec(&cose_key).expect("Failed to serialize key");
         let actual = serde_cbor::from_slice(&cose_key_cbor).expect("Failed to deserialize key");
         assert_eq!(cose_key, actual);
+    }
+
+    #[test]
+    fn test_akp_key_to_der_spki() {
+        // SEQUENCE { SEQUENCE { OID id-ml-dsa-NN }, BIT STRING { key } }, where
+        // the OID is NIST CSOR 2.16.840.1.101.3.4.3.{17,18,19} and the lengths
+        // follow from the FIPS 204 public key size.
+        let cases: [(COSEAlgorithm, usize, [u8; 22]); 3] = [
+            (
+                COSEAlgorithm::ML_DSA_44,
+                1312,
+                [
+                    0x30, 0x82, 0x05, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
+                    0x03, 0x04, 0x03, 0x11, 0x03, 0x82, 0x05, 0x21, 0x00,
+                ],
+            ),
+            (
+                COSEAlgorithm::ML_DSA_65,
+                1952,
+                [
+                    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
+                    0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+                ],
+            ),
+            (
+                COSEAlgorithm::ML_DSA_87,
+                2592,
+                [
+                    0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
+                    0x03, 0x04, 0x03, 0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
+                ],
+            ),
+        ];
+
+        for (alg, key_len, expected_prefix) in cases {
+            let pub_key: Vec<u8> = (0..key_len).map(|i| (i % 256) as u8).collect();
+            let cose_key = COSEKey {
+                alg,
+                key: COSEKeyType::AKP(COSEAKPKey {
+                    pub_key: pub_key.clone(),
+                }),
+            };
+            let actual = cose_key.der_spki().expect("Failed to serialize key");
+
+            assert_eq!(actual.len(), expected_prefix.len() + key_len, "{alg:?}");
+            assert_eq!(
+                &actual[..expected_prefix.len()],
+                &expected_prefix,
+                "{alg:?}"
+            );
+            assert_eq!(
+                &actual[expected_prefix.len()..],
+                pub_key.as_slice(),
+                "{alg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_akp_key_with_wrong_length_rejected() {
+        let cose_key = COSEKey {
+            alg: COSEAlgorithm::ML_DSA_65,
+            key: COSEKeyType::AKP(COSEAKPKey {
+                pub_key: vec![0; 1312],
+            }),
+        };
+        assert_eq!(cose_key.der_spki(), Err(CryptoError::MalformedInput));
+    }
+
+    #[test]
+    fn test_akp_key_to_cbor() {
+        for (alg, len) in [
+            (COSEAlgorithm::ML_DSA_44, 1312),
+            (COSEAlgorithm::ML_DSA_65, 1952),
+            (COSEAlgorithm::ML_DSA_87, 2592),
+        ] {
+            let cose_key = COSEKey {
+                alg,
+                key: COSEKeyType::AKP(COSEAKPKey {
+                    pub_key: vec![0xab; len],
+                }),
+            };
+            let cose_key_cbor = serde_cbor::to_vec(&cose_key).expect("Failed to serialize key");
+            let actual = serde_cbor::from_slice(&cose_key_cbor).expect("Failed to deserialize key");
+            assert_eq!(cose_key, actual);
+        }
+    }
+
+    #[test]
+    fn test_parse_akp_private_key_rejected() {
+        // {1: 7 (AKP), 3: -48, -1: h'AABB'}. The deserializer does not check
+        // the key length; that happens in der_spki.
+        let well_formed = decode_hex("A3010703382F2042AABB");
+        let key: COSEKey = from_slice(&well_formed).expect("well formed AKP key should parse");
+        assert_eq!(key.alg, COSEAlgorithm::ML_DSA_44);
+        match &key.key {
+            COSEKeyType::AKP(akp_key) => assert_eq!(akp_key.pub_key, vec![0xaa, 0xbb]),
+            other => panic!("expected AKP, got {:?}", other),
+        }
+
+        // The same key with -2, the AKP private key, added. That is the only
+        // difference, so the rejection can only come from the -2 handling.
+        let with_private_key = decode_hex("A4010703382F2042AABB214100");
+        assert!(from_slice::<COSEKey>(&with_private_key).is_err());
     }
 
     #[test]
